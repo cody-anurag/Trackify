@@ -1,0 +1,28 @@
+import { createApp } from './app.js';
+import { loadConfig } from './config.js';
+import { openDb } from './db.js';
+import { createYoutubeService } from './services/youtube.js';
+
+const config = loadConfig();
+const db = openDb(config.dbPath);
+const youtube = createYoutubeService({ apiKey: config.youtubeApiKey, maxPlaylistVideos: config.maxPlaylistVideos });
+const app = createApp({ db, config, youtube });
+
+if (!config.youtubeApiKey) {
+  console.warn('[trackify] YOUTUBE_API_KEY is not set: only single videos can be added, and their durations are filled in on first play.');
+}
+
+const server = app.listen(config.port, () => {
+  console.log(`[trackify] API listening on http://localhost:${config.port}`);
+});
+
+function shutdown(signal) {
+  console.log(`[trackify] ${signal} received, shutting down...`);
+  server.close(() => {
+    db.close();
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 10_000).unref();
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

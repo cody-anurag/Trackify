@@ -1,0 +1,28 @@
+import { getStreak } from './streak.js';
+import { levelInfo } from './xp.js';
+
+const initialsOf = (name) =>
+  name
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() ?? '')
+    .join('') || '?';
+
+/** The public shape of a user, with level and streak. Used by every screen's header and sidebar. */
+export function userSummary(db, userId, today) {
+  const u = db.prepare('SELECT id, name, email, xp, timezone, created_at FROM users WHERE id = ?').get(userId);
+  if (!u) return null;
+  const streak = getStreak(db, userId, today);
+  const pendingRow = db.prepare('SELECT COUNT(*) AS n FROM videos WHERE user_id = ? AND completed_at IS NULL').get(userId);
+  return {
+    id: u.id,
+    name: u.name,
+    email: u.email,
+    initials: initialsOf(u.name),
+    xp: u.xp,
+    ...levelInfo(u.xp),
+    streak: { current: streak.current, longest: streak.longest, studiedToday: streak.studiedToday },
+    pendingVideos: pendingRow.n,
+  };
+}
