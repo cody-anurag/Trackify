@@ -32,7 +32,10 @@ export function loadConfig(overrides = {}) {
   return {
     isProd,
     port: int(env.PORT, 3001),
-    dbPath: env.DATABASE_PATH ? path.resolve(env.DATABASE_PATH) : path.join(serverRoot, 'data', 'backly.db'),
+    // Turso (production): TURSO_DATABASE_URL=libsql://<db>.turso.io plus TURSO_AUTH_TOKEN.
+    // Otherwise a local SQLite file (development): DATABASE_PATH, default server/data/backly.db.
+    dbUrl: env.TURSO_DATABASE_URL || (env.DATABASE_PATH ? path.resolve(env.DATABASE_PATH) : path.join(serverRoot, 'data', 'backly.db')),
+    dbAuthToken: env.TURSO_AUTH_TOKEN || '',
     jwtSecret,
     cookieSecure: bool(env.COOKIE_SECURE, isProd),
     clientOrigins,

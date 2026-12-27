@@ -4,7 +4,7 @@ import { openDb } from './db.js';
 import { createYoutubeService } from './services/youtube.js';
 
 const config = loadConfig();
-const db = openDb(config.dbPath);
+const db = await openDb({ url: config.dbUrl, authToken: config.dbAuthToken });
 const youtube = createYoutubeService({ apiKey: config.youtubeApiKey, maxPlaylistVideos: config.maxPlaylistVideos });
 const app = createApp({ db, config, youtube });
 
@@ -13,7 +13,7 @@ if (!config.youtubeApiKey) {
 }
 
 const server = app.listen(config.port, () => {
-  console.log(`[trackify] API listening on http://localhost:${config.port}`);
+  console.log(`[trackify] API listening on http://localhost:${config.port} (database: ${config.dbUrl.startsWith('libsql:') ? 'Turso' : 'local file'})`);
 });
 
 function shutdown(signal) {

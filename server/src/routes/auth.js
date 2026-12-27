@@ -27,31 +27,29 @@ export function authRoutes({ db, config, authLimiter }) {
 
   router.post('/signup', authLimiter, async (req, res) => {
     const { name, email, password } = parse(signupSchema, req.body);
-    if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) {
+    if (await db.get('SELECT 1 AS x FROM users WHERE email = ?', email)) {
       throw conflict('An account with this email already exists. Try logging in.');
     }
     const hash = await bcrypt.hash(password, 12);
     let id;
     try {
-      id = db
-        .prepare('INSERT INTO users (name, email, password_hash, timezone, created_at) VALUES (?, ?, ?, ?, ?)')
-        .run(name, email, hash, req.clientTz ?? 'UTC', req.now.toISOString()).lastInsertRowid;
+      id = (await db.run('INSERT INTO users (name, email, password_hash, timezone, created_at) VALUES (?, ?, ?, ?, ?)', name, email, hash, req.clientTz ?? 'UTC', req.now.toISOString())).lastInsertRowid;
     } catch (err) {
       if (String(err.code).startsWith('SQLITE_CONSTRAINT')) throw conflict('An account with this email already exists. Try logging in.');
       throw err;
     }
     res.cookie(COOKIE_NAME, signToken(config, id), cookieOptions(config));
-    res.status(201).json({ user: userSummary(db, Number(id), req.today) });
+    res.status(201).json({ user: await userSummary(db, Number(id), req.today) });
   });
 
   router.post('/login', authLimiter, async (req, res) => {
     const { email, password } = parse(loginSchema, req.body);
-    const row = db.prepare('SELECT id, password_hash FROM users WHERE email = ?').get(email);
+    const row = await db.get('SELECT id, password_hash FROM users WHERE email = ?', email);
     const ok = await bcrypt.compare(password, row?.password_hash ?? DUMMY_HASH);
     if (!row || !ok) throw unauthorized('Invalid email or password.');
-    if (req.clientTz) db.prepare('UPDATE users SET timezone = ? WHERE id = ?').run(req.clientTz, row.id);
+    if (req.clientTz) await db.run('UPDATE users SET timezone = ? WHERE id = ?', req.clientTz, row.id);
     res.cookie(COOKIE_NAME, signToken(config, row.id), cookieOptions(config));
-    res.json({ user: userSummary(db, row.id, req.today) });
+    res.json({ user: await userSummary(db, row.id, req.today) });
   });
 
   router.post('/logout', (_req, res) => {
@@ -60,8 +58,8 @@ export function authRoutes({ db, config, authLimiter }) {
     res.status(204).end();
   });
 
-  router.get('/me', requireAuth(config, db), (req, res) => {
-    res.json({ user: userSummary(db, req.userId, req.today) });
+  router.get('/me', requireAuth(config, db), async (req, res) => {
+    res.json({ user: await userSummary(db, req.userId, req.today) });
   });
 
   return router;

@@ -14,16 +14,13 @@ export const videoDto = (v) => ({
 });
 
 /** All subjects of a user with progress numbers, tiles (one per video) and the next video to watch. */
-export function listSubjects(db, userId) {
-  const subjects = db
-    .prepare('SELECT id, name, color, created_at FROM subjects WHERE user_id = ? ORDER BY created_at DESC, id DESC')
-    .all(userId);
-  const videos = db
-    .prepare(
+export async function listSubjects(db, userId) {
+  const subjects = await db.all('SELECT id, name, color, created_at FROM subjects WHERE user_id = ? ORDER BY created_at DESC, id DESC', userId);
+  const videos = await db.all(
       `SELECT id, subject_id, title, thumbnail_url, duration_sec, watched_sec, completed_at
        FROM videos WHERE user_id = ? ORDER BY subject_id, position`,
-    )
-    .all(userId);
+    userId,
+  );
 
   const bySubject = new Map(subjects.map((s) => [s.id, []]));
   for (const v of videos) bySubject.get(v.subject_id)?.push(v);

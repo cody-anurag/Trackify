@@ -22,7 +22,7 @@ export function fakeYoutube() {
 
 export async function startApp(initial = '2026-12-21T10:00:00Z') {
   const state = { now: new Date(initial) };
-  const db = openDb(':memory:');
+  const db = await openDb({ url: ':memory:' });
   const config = loadConfig({ NODE_ENV: 'test', JWT_SECRET: 'j'.repeat(40), DISABLE_RATE_LIMIT: '1', CLIENT_DIST: '/nonexistent' });
   const app = createApp({ db, config, youtube: fakeYoutube(), clock: () => state.now });
   const server = await new Promise((resolve) => {

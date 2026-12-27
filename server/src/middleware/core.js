@@ -42,7 +42,7 @@ export function clockContext(clock) {
 
 /** Loads req.user from the cookie. Also keeps the stored time zone in sync with the browser. */
 export function requireAuth(config, db) {
-  return (req, _res, next) => {
+  return async (req, _res, next) => {
     const token = req.cookies?.[COOKIE_NAME];
     if (!token) return next(unauthorized());
     let payload;
@@ -51,16 +51,20 @@ export function requireAuth(config, db) {
     } catch {
       return next(unauthorized('Your session has expired. Please log in again.'));
     }
-    const user = db.prepare('SELECT id, timezone FROM users WHERE id = ?').get(Number(payload.sub));
-    if (!user) return next(unauthorized());
-    if (!req.clientTz) {
-      req.tz = resolveTimezone(user.timezone) ?? 'UTC';
-      req.today = dayInTz(req.now, req.tz);
-    } else if (user.timezone !== req.clientTz) {
-      db.prepare('UPDATE users SET timezone = ? WHERE id = ?').run(req.clientTz, user.id);
+    try {
+      const user = await db.get('SELECT id, timezone FROM users WHERE id = ?', Number(payload.sub));
+      if (!user) return next(unauthorized());
+      if (!req.clientTz) {
+        req.tz = resolveTimezone(user.timezone) ?? 'UTC';
+        req.today = dayInTz(req.now, req.tz);
+      } else if (user.timezone !== req.clientTz) {
+        await db.run('UPDATE users SET timezone = ? WHERE id = ?', req.clientTz, user.id);
+      }
+      req.userId = user.id;
+      return next();
+    } catch (err) {
+      return next(err);
     }
-    req.userId = user.id;
-    return next();
   };
 }
 

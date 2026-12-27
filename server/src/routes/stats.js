@@ -4,10 +4,8 @@ import { getStreak } from '../services/streak.js';
 import { addDays, monthDayLabel, weekdayLabel } from '../time.js';
 
 /** Buckets of "videos completed": 7 days, 30 days, or 13 weeks (for 90). */
-function buildChart(db, userId, today, range) {
-  const rows = db
-    .prepare('SELECT day, videos_completed AS n FROM daily_stats WHERE user_id = ? AND day >= ? AND day <= ?')
-    .all(userId, addDays(today, -(range - 1)), today);
+async function buildChart(db, userId, today, range) {
+  const rows = await db.all('SELECT day, videos_completed AS n FROM daily_stats WHERE user_id = ? AND day >= ? AND day <= ?', userId, addDays(today, -(range - 1)), today);
   const perDay = new Map(rows.map((r) => [r.day, r.n]));
 
   let buckets;
@@ -33,19 +31,19 @@ function buildChart(db, userId, today, range) {
 export function statsRoutes({ db }) {
   const router = Router();
 
-  router.get('/dashboard', (req, res) => {
+  router.get('/dashboard', async (req, res) => {
     const userId = req.userId;
     const today = req.today;
     const range = [7, 30, 90].includes(Number(req.query.range)) ? Number(req.query.range) : 7;
 
-    const totals = db.prepare('SELECT COUNT(*) AS total, COALESCE(SUM(completed_at IS NOT NULL), 0) AS completed FROM videos WHERE user_id = ?').get(userId);
-    const sumDays = (from, to) =>
-      db.prepare('SELECT COALESCE(SUM(videos_completed), 0) AS n FROM daily_stats WHERE user_id = ? AND day >= ? AND day <= ?').get(userId, from, to).n;
-    const thisWeek = sumDays(addDays(today, -6), today);
-    const lastWeek = sumDays(addDays(today, -13), addDays(today, -7));
+    const totals = await db.get('SELECT COUNT(*) AS total, COALESCE(SUM(completed_at IS NOT NULL), 0) AS completed FROM videos WHERE user_id = ?', userId);
+    const sumDays = async (from, to) =>
+      (await db.get('SELECT COALESCE(SUM(videos_completed), 0) AS n FROM daily_stats WHERE user_id = ? AND day >= ? AND day <= ?', userId, from, to)).n;
+    const thisWeek = await sumDays(addDays(today, -6), today);
+    const lastWeek = await sumDays(addDays(today, -13), addDays(today, -7));
 
-    const upNext = db
-      .prepare(
+    const upNext = (
+      await db.all(
         `SELECT * FROM (
            SELECT v.id, v.subject_id, v.title, v.thumbnail_url, v.duration_sec, v.watched_sec, v.last_watched_at,
                   s.name AS subject_name, s.color,
@@ -55,9 +53,9 @@ export function statsRoutes({ db }) {
          ) WHERE rn = 1
          ORDER BY (last_watched_at IS NULL), last_watched_at DESC, subject_id
          LIMIT 4`,
+        userId,
       )
-      .all(userId)
-      .map((r) => ({
+    ).map((r) => ({
         id: r.id,
         subjectId: r.subject_id,
         subjectName: r.subject_name,
@@ -69,19 +67,19 @@ export function statsRoutes({ db }) {
         xp: XP_PER_VIDEO,
       }));
 
-    const subjects = db
-      .prepare(
+    const subjects = (
+      await db.all(
         `SELECT s.id, s.name, s.color, COUNT(v.id) AS total, COALESCE(SUM(v.completed_at IS NOT NULL), 0) AS completed
          FROM subjects s LEFT JOIN videos v ON v.subject_id = s.id
          WHERE s.user_id = ? GROUP BY s.id ORDER BY s.created_at DESC, s.id DESC LIMIT 5`,
+        userId,
       )
-      .all(userId)
-      .map((s) => ({ ...s, pct: s.total ? Math.round((s.completed / s.total) * 100) : 0 }));
+    ).map((s) => ({ ...s, pct: s.total ? Math.round((s.completed / s.total) * 100) : 0 }));
 
-    const goalRow = db.prepare('SELECT COUNT(*) AS total, COALESCE(SUM(completed_at IS NOT NULL), 0) AS done FROM goals WHERE user_id = ? AND day = ?').get(userId, today);
-    const goals = db.prepare('SELECT id, title, completed_at FROM goals WHERE user_id = ? AND day = ? ORDER BY id').all(userId, today).map((g) => ({ id: g.id, title: g.title, completed: Boolean(g.completed_at) }));
+    const goalRow = await db.get('SELECT COUNT(*) AS total, COALESCE(SUM(completed_at IS NOT NULL), 0) AS done FROM goals WHERE user_id = ? AND day = ?', userId, today);
+    const goals = (await db.all('SELECT id, title, completed_at FROM goals WHERE user_id = ? AND day = ? ORDER BY id', userId, today)).map((g) => ({ id: g.id, title: g.title, completed: Boolean(g.completed_at) }));
 
-    const streak = getStreak(db, userId, today);
+    const streak = await getStreak(db, userId, today);
 
     res.json({
       today,
@@ -93,38 +91,42 @@ export function statsRoutes({ db }) {
         deltaWeek: thisWeek - lastWeek,
       },
       streak: { current: streak.current, longest: streak.longest, studiedToday: streak.studiedToday, last7: streak.last7 },
-      chart: buildChart(db, userId, today, range),
+      chart: await buildChart(db, userId, today, range),
       upNext,
       subjects,
       goals: { total: goalRow.total, done: goalRow.done, items: goals, xpPerGoal: XP_PER_GOAL, limit: MAX_GOALS_PER_DAY },
     });
   });
 
-  router.get('/activity', (req, res) => {
+  router.get('/activity', async (req, res) => {
     const userId = req.userId;
     const today = req.today;
     const weekFrom = addDays(today, -6);
 
-    const week = db
-      .prepare('SELECT COALESCE(SUM(videos_completed), 0) AS videos, COALESCE(SUM(xp), 0) AS xp, COALESCE(SUM(focus_sec), 0) AS focusSec FROM daily_stats WHERE user_id = ? AND day >= ? AND day <= ?')
-      .get(userId, weekFrom, today);
-    const streak = getStreak(db, userId, today);
+    const week = await db.get(
+      'SELECT COALESCE(SUM(videos_completed), 0) AS videos, COALESCE(SUM(xp), 0) AS xp, COALESCE(SUM(focus_sec), 0) AS focusSec FROM daily_stats WHERE user_id = ? AND day >= ? AND day <= ?',
+      userId,
+      weekFrom,
+      today,
+    );
+    const streak = await getStreak(db, userId, today);
 
-    const heatmap = db
-      .prepare('SELECT day AS date, videos_completed AS count FROM daily_stats WHERE user_id = ? AND day >= ? AND day <= ? AND videos_completed > 0 ORDER BY day')
-      .all(userId, addDays(today, -300), today);
+    const heatmap = await db.all(
+      'SELECT day AS date, videos_completed AS count FROM daily_stats WHERE user_id = ? AND day >= ? AND day <= ? AND videos_completed > 0 ORDER BY day',
+      userId,
+      addDays(today, -300),
+      today,
+    );
 
-    const events = db
-      .prepare('SELECT id, kind, title, subject_name, xp, created_at FROM xp_events WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 30')
-      .all(userId)
-      .map((e) => ({ id: e.id, kind: e.kind, title: e.title, subjectName: e.subject_name, xp: e.xp, createdAt: e.created_at }));
+    const events = (
+      await db.all('SELECT id, kind, title, subject_name, xp, created_at FROM xp_events WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 30', userId)
+    ).map((e) => ({ id: e.id, kind: e.kind, title: e.title, subjectName: e.subject_name, xp: e.xp, createdAt: e.created_at }));
 
-    const subjectXp = db
-      .prepare(
-        `SELECT subject_name AS name, MAX(subject_color) AS color, SUM(xp) AS xp
+    const subjectXp = await db.all(
+      `SELECT subject_name AS name, MAX(subject_color) AS color, SUM(xp) AS xp
          FROM xp_events WHERE user_id = ? AND kind = 'video' GROUP BY subject_name ORDER BY xp DESC LIMIT 8`,
-      )
-      .all(userId);
+      userId,
+    );
 
     res.json({
       today,

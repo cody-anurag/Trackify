@@ -2,11 +2,9 @@ import { STUDY_THRESHOLD_SEC } from '../constants.js';
 import { addDays, diffDays } from '../time.js';
 
 /** Days (ascending) on which the user studied. */
-function studyDays(db, userId) {
-  return db
-    .prepare('SELECT day FROM daily_stats WHERE user_id = ? AND (videos_completed > 0 OR focus_sec > 0 OR watch_sec >= ?) ORDER BY day ASC')
-    .all(userId, STUDY_THRESHOLD_SEC)
-    .map((r) => r.day);
+async function studyDays(db, userId) {
+  const rows = await db.all('SELECT day FROM daily_stats WHERE user_id = ? AND (videos_completed > 0 OR focus_sec > 0 OR watch_sec >= ?) ORDER BY day ASC', userId, STUDY_THRESHOLD_SEC);
+  return rows.map((r) => r.day);
 }
 
 /**
@@ -14,8 +12,8 @@ function studyDays(db, userId) {
  *          (the streak is still alive until the day is over).
  * longest: best run ever.
  */
-export function getStreak(db, userId, today) {
-  const days = studyDays(db, userId);
+export async function getStreak(db, userId, today) {
+  const days = await studyDays(db, userId);
   const set = new Set(days);
   const studiedToday = set.has(today);
 

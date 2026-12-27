@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { createClient } from '@libsql/client';
 
 const MIGRATIONS = [
   /* 1 */ `
@@ -118,84 +118,135 @@ const MIGRATIONS = [
   `,
 ];
 
+
+const plain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date) && !ArrayBuffer.isView(v);
+
+/** Turns a libSQL result into plain objects ({ column: value }). */
+function toRows(result) {
+  return result.rows.map((row) => Object.fromEntries(result.columns.map((name, i) => [name, row[i]])));
+}
+
 /**
- * Thin wrapper over Node's built-in SQLite (node:sqlite) that exposes the small
- * API the app uses: prepare().run/get/all, exec, pragma, transaction, close.
- * Rows are returned as plain objects. No native compilation is needed.
+ * Small async API over libSQL (Turso, or a local SQLite file for development and tests):
+ *   await db.get(sql, ...params)   one row or undefined
+ *   await db.all(sql, ...params)   array of rows
+ *   await db.run(sql, ...params)   { changes, lastInsertRowid }
+ *   await db.transaction(async (tx) => { ... })   tx has the same methods; commits when fn returns, rolls back when it throws
+ * Params are positional, or one object for named parameters (@name).
+ * Everything that must be atomic has to use `tx`, not `db`, inside a transaction callback.
  */
-class Db {
-  constructor(file) {
-    this.raw = new DatabaseSync(file);
-    this.depth = 0;
+class Conn {
+  constructor(target) {
+    this.target = target; // a libSQL Client or Transaction
   }
 
-  prepare(sql) {
-    const stmt = this.raw.prepare(sql);
-    return {
-      run: (...args) => stmt.run(...args),
-      get: (...args) => {
-        const row = stmt.get(...args);
-        return row ? { ...row } : undefined;
-      },
-      all: (...args) => stmt.all(...args).map((r) => ({ ...r })),
-    };
+  async #execute(sql, args) {
+    const clean = args.map((a) => (a === undefined ? null : a));
+    const stmt = clean.length === 1 && plain(clean[0]) ? { sql, args: clean[0] } : { sql, args: clean };
+    return this.target.execute(stmt);
   }
 
-  exec(sql) {
-    this.raw.exec(sql);
+  async get(sql, ...args) {
+    return toRows(await this.#execute(sql, args))[0];
   }
 
-  pragma(text, { simple = false } = {}) {
-    if (text.includes('=')) {
-      this.raw.exec(`PRAGMA ${text}`);
-      return undefined;
-    }
-    const rows = this.raw.prepare(`PRAGMA ${text}`).all().map((r) => ({ ...r }));
-    return simple ? Object.values(rows[0] ?? {})[0] : rows;
+  async all(sql, ...args) {
+    return toRows(await this.#execute(sql, args));
   }
 
-  /** Returns a function that runs fn inside a transaction (nested calls use savepoints). */
-  transaction(fn) {
-    return (...args) => {
-      const outer = this.depth === 0;
-      const name = `sp_${this.depth}`;
-      this.raw.exec(outer ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${name}`);
-      this.depth += 1;
+  async run(sql, ...args) {
+    const r = await this.#execute(sql, args);
+    return { changes: r.rowsAffected, lastInsertRowid: r.lastInsertRowid === undefined ? undefined : Number(r.lastInsertRowid) };
+  }
+}
+
+class Db extends Conn {
+  constructor(client) {
+    super(client);
+    this.client = client;
+  }
+
+  async transaction(fn) {
+    const tx = await this.client.transaction('write');
+    try {
+      const result = await fn(new Conn(tx));
+      await tx.commit();
+      return result;
+    } catch (err) {
       try {
-        const result = fn(...args);
-        this.depth -= 1;
-        this.raw.exec(outer ? 'COMMIT' : `RELEASE ${name}`);
-        return result;
-      } catch (err) {
-        this.depth -= 1;
-        this.raw.exec(outer ? 'ROLLBACK' : `ROLLBACK TO ${name}; RELEASE ${name}`);
-        throw err;
+        await tx.rollback();
+      } catch {
+        /* the original error is the one that matters */
       }
-    };
+      throw err;
+    } finally {
+      tx.close();
+    }
+  }
+
+  /** Runs several statements as one atomic unit. */
+  async batch(statements) {
+    await this.client.batch(statements, 'write');
   }
 
   close() {
-    this.raw.close();
+    this.client.close();
   }
 }
 
-/** Opens (and migrates) the SQLite database. Use ':memory:' for tests. */
-export function openDb(file) {
-  if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
-  const db = new Db(file);
-  db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
-  db.pragma('busy_timeout = 5000');
-  migrate(db);
+/**
+ * Opens (and migrates) the database.
+ *   url: 'libsql://your-db.turso.io' (with authToken), or a local file path, or ':memory:' for tests.
+ */
+export async function openDb({ url, authToken } = {}) {
+  let target = url;
+  if (!target || target === ':memory:') {
+    target = 'file::memory:';
+  } else if (!/^(libsql|https?|wss?|file):/.test(target)) {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    target = `file:${target}`;
+  } else if (target.startsWith('file:') && !target.startsWith('file::memory:')) {
+    fs.mkdirSync(path.dirname(target.slice(5)), { recursive: true });
+  }
+  const db = new Db(createClient({ url: target, authToken: authToken || undefined }));
+  if (target.startsWith('file:')) await db.run('PRAGMA foreign_keys = ON').catch(() => {});
+  await migrate(db);
   return db;
 }
 
-function migrate(db) {
-  const current = db.pragma('user_version', { simple: true });
+/** One statement per entry: strips `--` comment lines and splits on semicolons (none of our SQL has one inside a string). */
+const statementsOf = (script) =>
+  script
+    .split('\n')
+    .filter((line) => !line.trim().startsWith('--'))
+    .join('\n')
+    .split(';')
+    .map((x) => x.trim())
+    .filter(Boolean);
+
+async function currentVersion(db) {
+  await db.run('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');
+  const row = await db.get('SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations');
+  if (row.v > 0) return row.v;
+
+  // A database created by an earlier release (which tracked the version with PRAGMA user_version) already has the tables.
+  const hasUsers = await db.get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'users'");
+  if (!hasUsers) return 0;
+  const cols = await db.all('PRAGMA table_info(daily_stats)');
+  const legacy = cols.some((c) => c.name === 'focus_sec') ? 2 : 1;
+  for (let v = 1; v <= legacy; v += 1) {
+    await db.run('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)', v, new Date().toISOString());
+  }
+  return legacy;
+}
+
+async function migrate(db) {
+  const current = await currentVersion(db);
   for (let v = current; v < MIGRATIONS.length; v += 1) {
-    db.transaction(() => {
-      db.exec(MIGRATIONS[v]);
-      db.pragma(`user_version = ${v + 1}`);
-    })();
+    // One atomic batch per migration: either all of it is applied and recorded, or none of it.
+    await db.batch([
+      ...statementsOf(MIGRATIONS[v]),
+      { sql: 'INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)', args: [v + 1, new Date().toISOString()] },
+    ]);
   }
 }

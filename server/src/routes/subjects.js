@@ -16,31 +16,29 @@ const renameSchema = z.object({ name: nameSchema });
 export function subjectRoutes({ db, youtube }) {
   const router = Router();
 
-  const owned = (userId, id) => {
-    const subject = db.prepare('SELECT id, name, color FROM subjects WHERE id = ? AND user_id = ?').get(id, userId);
+  const owned = async (userId, id, conn = db) => {
+    const subject = await conn.get('SELECT id, name, color FROM subjects WHERE id = ? AND user_id = ?', id, userId);
     if (!subject) throw notFound('Subject not found.');
     return subject;
   };
 
   /** Inserts the resolved videos at the end of a subject. Call inside a transaction. */
-  const insertVideos = (userId, subjectId, resolved, now) => {
-    const stats = db.prepare('SELECT COUNT(*) AS n, COALESCE(MAX(position), 0) AS maxPos FROM videos WHERE subject_id = ?').get(subjectId);
+  const insertVideos = async (tx, userId, subjectId, resolved, now) => {
+    const stats = await tx.get('SELECT COUNT(*) AS n, COALESCE(MAX(position), 0) AS maxPos FROM videos WHERE subject_id = ?', subjectId);
     let position = stats.maxPos;
     let total = stats.n;
     let added = 0;
     let skipped = 0;
     let limited = false;
-    const insert = db.prepare(
-      `INSERT OR IGNORE INTO videos (subject_id, user_id, youtube_id, title, channel, thumbnail_url, duration_sec, position, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
+    const insertSql = `INSERT OR IGNORE INTO videos (subject_id, user_id, youtube_id, title, channel, thumbnail_url, duration_sec, position, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
     for (const v of resolved.videos) {
       if (total >= MAX_VIDEOS_PER_SUBJECT) {
         limited = true;
         break;
       }
       position += 1;
-      const info = insert.run(subjectId, userId, v.youtubeId, v.title.slice(0, 300), v.channel.slice(0, 120), v.thumbnailUrl, v.durationSec, position, now.toISOString());
+      const info = await tx.run(insertSql, subjectId, userId, v.youtubeId, v.title.slice(0, 300), v.channel.slice(0, 120), v.thumbnailUrl, v.durationSec, position, now.toISOString());
       if (info.changes === 0) {
         position -= 1;
         skipped += 1;
@@ -52,8 +50,8 @@ export function subjectRoutes({ db, youtube }) {
     return { added, skipped, limited };
   };
 
-  const respond = (res, userId, resolved, result) => {
-    const subject = listSubjects(db, userId).find((s) => s.id === result.subjectId);
+  const respond = async (res, userId, resolved, result) => {
+    const subject = (await listSubjects(db, userId)).find((s) => s.id === result.subjectId);
     res.status(201).json({
       subject,
       added: result.added,
@@ -64,8 +62,8 @@ export function subjectRoutes({ db, youtube }) {
     });
   };
 
-  router.get('/', (req, res) => {
-    res.json({ subjects: listSubjects(db, req.userId) });
+  router.get('/', async (req, res) => {
+    res.json({ subjects: await listSubjects(db, req.userId) });
   });
 
   router.post('/import', async (req, res) => {
@@ -73,63 +71,66 @@ export function subjectRoutes({ db, youtube }) {
     const resolved = await youtube.resolve(url);
     const userId = req.userId;
 
-    const result = db.transaction(() => {
-      let subject = db.prepare('SELECT id FROM subjects WHERE user_id = ? AND name = ? COLLATE NOCASE').get(userId, subjectName);
+    const result = await db.transaction(async (tx) => {
+      let subject = await tx.get('SELECT id FROM subjects WHERE user_id = ? AND name = ? COLLATE NOCASE', userId, subjectName);
       let createdSubject = false;
       if (!subject) {
-        const count = db.prepare('SELECT COUNT(*) AS n FROM subjects WHERE user_id = ?').get(userId).n;
+        const count = (await tx.get('SELECT COUNT(*) AS n FROM subjects WHERE user_id = ?', userId)).n;
         if (count >= MAX_SUBJECTS_PER_USER) throw conflict(`You can have up to ${MAX_SUBJECTS_PER_USER} subjects.`);
-        const info = db
-          .prepare('INSERT INTO subjects (user_id, name, color, created_at) VALUES (?, ?, ?, ?)')
-          .run(userId, subjectName, SUBJECT_COLORS[count % SUBJECT_COLORS.length], req.now.toISOString());
+        const info = await tx.run('INSERT INTO subjects (user_id, name, color, created_at) VALUES (?, ?, ?, ?)', userId, subjectName, SUBJECT_COLORS[count % SUBJECT_COLORS.length], req.now.toISOString());
         subject = { id: Number(info.lastInsertRowid) };
         createdSubject = true;
       }
 
-      const { added, skipped, limited } = insertVideos(userId, subject.id, resolved, req.now);
+      const { added, skipped, limited } = await insertVideos(tx, userId, subject.id, resolved, req.now);
       return { subjectId: subject.id, createdSubject, added, skipped, limited };
-    })();
+    });
 
-    respond(res, userId, resolved, result);
+    await respond(res, userId, resolved, result);
   });
 
   // Add a video or playlist to an existing subject (link only).
   router.post('/:id/videos', async (req, res) => {
     const id = idParam(req.params.id);
-    owned(req.userId, id); // 404 before any network call
+    await owned(req.userId, id); // 404 before any network call
     const { url } = parse(linkSchema, req.body);
     const resolved = await youtube.resolve(url);
     const userId = req.userId;
 
-    const result = db.transaction(() => {
-      owned(userId, id); // still there?
-      return { subjectId: id, createdSubject: false, ...insertVideos(userId, id, resolved, req.now) };
-    })();
-    respond(res, userId, resolved, result);
+    const result = await db.transaction(async (tx) => {
+      await owned(userId, id, tx); // still there?
+      return { subjectId: id, createdSubject: false, ...(await insertVideos(tx, userId, id, resolved, req.now)) };
+    });
+    await respond(res, userId, resolved, result);
   });
 
-  router.get('/:id', (req, res) => {
+  router.get('/:id', async (req, res) => {
     const id = idParam(req.params.id);
-    owned(req.userId, id);
-    const subject = listSubjects(db, req.userId).find((s) => s.id === id);
-    const videos = db.prepare('SELECT * FROM videos WHERE subject_id = ? ORDER BY position').all(id).map(videoDto);
+    await owned(req.userId, id);
+    const subject = (await listSubjects(db, req.userId)).find((s) => s.id === id);
+    const videos = (await db.all('SELECT * FROM videos WHERE subject_id = ? ORDER BY position', id)).map(videoDto);
     res.json({ subject, videos });
   });
 
-  router.patch('/:id', (req, res) => {
+  router.patch('/:id', async (req, res) => {
     const id = idParam(req.params.id);
-    owned(req.userId, id);
+    await owned(req.userId, id);
     const { name } = parse(renameSchema, req.body);
-    const clash = db.prepare('SELECT id FROM subjects WHERE user_id = ? AND name = ? COLLATE NOCASE AND id <> ?').get(req.userId, name, id);
+    const clash = await db.get('SELECT id FROM subjects WHERE user_id = ? AND name = ? COLLATE NOCASE AND id <> ?', req.userId, name, id);
     if (clash) throw conflict('You already have a subject with that name.');
-    db.prepare('UPDATE subjects SET name = ? WHERE id = ?').run(name, id);
-    res.json({ subject: listSubjects(db, req.userId).find((s) => s.id === id) });
+    await db.run('UPDATE subjects SET name = ? WHERE id = ?', name, id);
+    res.json({ subject: (await listSubjects(db, req.userId)).find((s) => s.id === id) });
   });
 
-  router.delete('/:id', (req, res) => {
+  router.delete('/:id', async (req, res) => {
     const id = idParam(req.params.id);
-    owned(req.userId, id);
-    db.prepare('DELETE FROM subjects WHERE id = ?').run(id);
+    await owned(req.userId, id);
+    // Spelled out (instead of relying on ON DELETE CASCADE) so it behaves the same on every database host.
+    await db.transaction(async (tx) => {
+      await tx.run('UPDATE pomodoro_sessions SET subject_id = NULL WHERE subject_id = ?', id);
+      await tx.run('DELETE FROM videos WHERE subject_id = ?', id);
+      await tx.run('DELETE FROM subjects WHERE id = ?', id);
+    });
     res.status(204).end();
   });
 

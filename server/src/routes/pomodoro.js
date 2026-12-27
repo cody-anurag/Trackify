@@ -35,23 +35,20 @@ const dto = (p) => ({
 export function pomodoroRoutes({ db }) {
   const router = Router();
 
-  const owned = (userId, id) => {
-    const row = db.prepare(`${SELECT} WHERE p.id = ? AND p.user_id = ?`).get(id, userId);
+  const owned = async (userId, id) => {
+    const row = await db.get(`${SELECT} WHERE p.id = ? AND p.user_id = ?`, id, userId);
     if (!row) throw notFound('Study block not found.');
     return row;
   };
 
-  router.get('/', (req, res) => {
+  router.get('/', async (req, res) => {
     const userId = req.userId;
-    const active = db.prepare(`${SELECT} WHERE p.user_id = ? AND p.status = 'running'`).get(userId);
-    const today = db.prepare('SELECT focus_sec AS focusSec FROM daily_stats WHERE user_id = ? AND day = ?').get(userId, req.today);
-    const doneToday = db
-      .prepare("SELECT COUNT(*) AS n FROM xp_events WHERE user_id = ? AND kind = 'pomodoro' AND day = ?")
-      .get(userId, req.today).n;
-    const recent = db
-      .prepare(`${SELECT} WHERE p.user_id = ? AND p.status = 'completed' ORDER BY p.completed_at DESC, p.id DESC LIMIT 8`)
-      .all(userId)
-      .map(dto);
+    const active = await db.get(`${SELECT} WHERE p.user_id = ? AND p.status = 'running'`, userId);
+    const today = await db.get('SELECT focus_sec AS focusSec FROM daily_stats WHERE user_id = ? AND day = ?', userId, req.today);
+    const doneToday = (await db.get("SELECT COUNT(*) AS n FROM xp_events WHERE user_id = ? AND kind = 'pomodoro' AND day = ?", userId, req.today)).n;
+    const recent = (
+      await db.all(`${SELECT} WHERE p.user_id = ? AND p.status = 'completed' ORDER BY p.completed_at DESC, p.id DESC LIMIT 8`, userId)
+    ).map(dto);
     res.json({
       now: req.now.toISOString(),
       active: active ? dto(active) : null,
@@ -61,48 +58,52 @@ export function pomodoroRoutes({ db }) {
     });
   });
 
-  router.post('/', (req, res) => {
+  router.post('/', async (req, res) => {
     const { durationMin, label, subjectId } = parse(startSchema, req.body);
     const userId = req.userId;
 
     let subject = null;
     if (subjectId) {
-      subject = db.prepare('SELECT id, name FROM subjects WHERE id = ? AND user_id = ?').get(subjectId, userId);
+      subject = await db.get('SELECT id, name FROM subjects WHERE id = ? AND user_id = ?', subjectId, userId);
       if (!subject) throw badRequest('Choose one of your subjects.');
     }
     const name = label || subject?.name || 'Study block';
     const endsAt = new Date(req.now.getTime() + durationMin * 60_000);
 
-    const id = db.transaction(() => {
-      const running = db.prepare("SELECT id FROM pomodoro_sessions WHERE user_id = ? AND status = 'running'").get(userId);
+    const id = await db.transaction(async (tx) => {
+      const running = await tx.get("SELECT id FROM pomodoro_sessions WHERE user_id = ? AND status = 'running'", userId);
       if (running) throw conflict('You already have a study block running.');
-      return Number(
-        db
-          .prepare(
-            `INSERT INTO pomodoro_sessions (user_id, subject_id, label, duration_min, status, started_at, ends_at)
+      const info = await tx.run(
+        `INSERT INTO pomodoro_sessions (user_id, subject_id, label, duration_min, status, started_at, ends_at)
              VALUES (?, ?, ?, ?, 'running', ?, ?)`,
-          )
-          .run(userId, subject?.id ?? null, name, durationMin, req.now.toISOString(), endsAt.toISOString()).lastInsertRowid,
+        userId,
+        subject?.id ?? null,
+        name,
+        durationMin,
+        req.now.toISOString(),
+        endsAt.toISOString(),
       );
-    })();
+      return Number(info.lastInsertRowid);
+    });
 
-    res.status(201).json({ now: req.now.toISOString(), session: dto(owned(userId, id)) });
+    res.status(201).json({ now: req.now.toISOString(), session: dto(await owned(userId, id)) });
   });
 
-  router.post('/:id/complete', (req, res) => {
+  router.post('/:id/complete', async (req, res) => {
     const id = idParam(req.params.id);
     const userId = req.userId;
-    const session = owned(userId, id);
+    const session = await owned(userId, id);
 
-    const xpAwarded = db.transaction(() => {
+    const xpAwarded = await db.transaction(async (tx) => {
       if (session.status === 'completed') return 0; // idempotent
       if (session.status === 'cancelled') throw conflict('This study block was cancelled.');
       const remainingMs = new Date(session.ends_at).getTime() - req.now.getTime();
       if (remainingMs > POMODORO_GRACE_SEC * 1000) throw badRequest("This study block isn't finished yet.");
 
-      db.prepare("UPDATE pomodoro_sessions SET status = 'completed', completed_at = ? WHERE id = ?").run(req.now.toISOString(), id);
-      bumpDaily(db, userId, req.today, { focusSec: session.duration_min * 60 });
-      return awardXp(db, {
+      const done = await tx.run("UPDATE pomodoro_sessions SET status = 'completed', completed_at = ? WHERE id = ? AND status = 'running'", req.now.toISOString(), id);
+      if (done.changes === 0) return 0; // another request completed it first
+      await bumpDaily(tx, userId, req.today, { focusSec: session.duration_min * 60 });
+      return awardXp(tx, {
         userId,
         kind: 'pomodoro',
         refKey: `pomodoro-${id}`,
@@ -113,17 +114,17 @@ export function pomodoroRoutes({ db }) {
         day: req.today,
         now: req.now,
       });
-    })();
+    });
 
-    res.json({ session: dto(owned(userId, id)), xpAwarded, user: userSummary(db, userId, req.today) });
+    res.json({ session: dto(await owned(userId, id)), xpAwarded, user: await userSummary(db, userId, req.today) });
   });
 
-  router.post('/:id/cancel', (req, res) => {
+  router.post('/:id/cancel', async (req, res) => {
     const id = idParam(req.params.id);
-    const session = owned(req.userId, id);
+    const session = await owned(req.userId, id);
     if (session.status === 'completed') throw conflict('This study block is already completed.');
-    db.prepare("UPDATE pomodoro_sessions SET status = 'cancelled' WHERE id = ? AND status = 'running'").run(id);
-    res.json({ session: dto(owned(req.userId, id)) });
+    await db.run("UPDATE pomodoro_sessions SET status = 'cancelled' WHERE id = ? AND status = 'running'", id);
+    res.json({ session: dto(await owned(req.userId, id)) });
   });
 
   return router;
