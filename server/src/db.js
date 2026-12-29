@@ -116,6 +116,21 @@ const MIGRATIONS = [
   -- At most one running block per user.
   CREATE UNIQUE INDEX idx_pomodoro_one_running ON pomodoro_sessions(user_id) WHERE status = 'running';
   `,
+  /* 3: Google sign-in and email verification */ `
+  ALTER TABLE users ADD COLUMN google_id TEXT;
+  ALTER TABLE users ADD COLUMN email_verified_at TEXT;
+  CREATE UNIQUE INDEX idx_users_google_id ON users(google_id) WHERE google_id IS NOT NULL;
+  -- Accounts that existed before verification was added keep working.
+  UPDATE users SET email_verified_at = created_at;
+  CREATE TABLE email_tokens (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT    NOT NULL UNIQUE,
+    expires_at TEXT    NOT NULL,
+    created_at TEXT    NOT NULL
+  );
+  CREATE INDEX idx_email_tokens_user ON email_tokens(user_id);
+  `,
 ];
 
 

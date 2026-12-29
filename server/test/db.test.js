@@ -59,12 +59,14 @@ test('a database made by the earlier release (PRAGMA user_version) is adopted wi
   old.close();
 
   const db = await openDb({ url: file });
-  assert.equal((await db.get('SELECT name, xp FROM users')).xp, 135);
-  assert.equal((await db.get('SELECT MAX(version) AS v FROM schema_migrations')).v, 2);
+  const old2 = await db.get('SELECT name, xp, email_verified_at FROM users');
+  assert.equal(old2.xp, 135);
+  assert.ok(old2.email_verified_at, 'accounts from before verification stay usable');
+  assert.equal((await db.get('SELECT MAX(version) AS v FROM schema_migrations')).v, 3);
   db.close();
   // Opening again does not run anything twice.
   const again = await openDb({ url: file });
-  assert.equal((await again.get('SELECT COUNT(*) AS n FROM schema_migrations')).n, 2);
+  assert.equal((await again.get('SELECT COUNT(*) AS n FROM schema_migrations')).n, 3);
   again.close();
 });
 
@@ -73,7 +75,7 @@ test('a brand new database gets every migration once', async () => {
   const a = await openDb({ url: file });
   a.close();
   const b = await openDb({ url: file });
-  assert.equal((await b.get('SELECT COUNT(*) AS n FROM schema_migrations')).n, 2);
+  assert.equal((await b.get('SELECT COUNT(*) AS n FROM schema_migrations')).n, 3);
   assert.ok(await b.get("SELECT 1 AS x FROM sqlite_master WHERE name = 'pomodoro_sessions'"));
   b.close();
 });

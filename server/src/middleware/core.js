@@ -52,7 +52,7 @@ export function requireAuth(config, db) {
       return next(unauthorized('Your session has expired. Please log in again.'));
     }
     try {
-      const user = await db.get('SELECT id, timezone FROM users WHERE id = ?', Number(payload.sub));
+      const user = await db.get('SELECT id, timezone, email_verified_at FROM users WHERE id = ?', Number(payload.sub));
       if (!user) return next(unauthorized());
       if (!req.clientTz) {
         req.tz = resolveTimezone(user.timezone) ?? 'UTC';
@@ -61,10 +61,21 @@ export function requireAuth(config, db) {
         await db.run('UPDATE users SET timezone = ? WHERE id = ?', req.clientTz, user.id);
       }
       req.userId = user.id;
+      req.emailVerified = Boolean(user.email_verified_at);
       return next();
     } catch (err) {
       return next(err);
     }
+  };
+}
+
+/** When email verification is on, the app's data routes are closed to accounts that have not confirmed their email. */
+export function requireVerified(config) {
+  return (req, _res, next) => {
+    if (config.requireEmailVerification && !req.emailVerified) {
+      return next(new HttpError(403, 'Please confirm your email address to continue.', 'email_unverified'));
+    }
+    return next();
   };
 }
 

@@ -29,8 +29,35 @@ export function loadConfig(overrides = {}) {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const publicUrl = (env.PUBLIC_URL || clientOrigins[0]).replace(/\/+$/, '');
+
+  const mail = {
+    provider: (env.MAIL_PROVIDER || '').toLowerCase(), // brevo | resend | log (prints the link, for development)
+    apiKey: env.MAIL_API_KEY || '',
+    from: env.MAIL_FROM || '',
+    fromName: env.MAIL_FROM_NAME || 'Trackify',
+  };
+  if (mail.provider && !['brevo', 'resend', 'log'].includes(mail.provider)) {
+    throw new Error('MAIL_PROVIDER must be brevo, resend or log.');
+  }
+  if (['brevo', 'resend'].includes(mail.provider) && (!mail.apiKey || !mail.from)) {
+    throw new Error(`MAIL_PROVIDER=${mail.provider} needs MAIL_API_KEY and MAIL_FROM.`);
+  }
+  // Verification is on whenever email sending is configured, unless REQUIRE_EMAIL_VERIFICATION says otherwise.
+  const requireEmailVerification = bool(env.REQUIRE_EMAIL_VERIFICATION, Boolean(mail.provider));
+  if (requireEmailVerification && !mail.provider && env.NODE_ENV !== 'test') {
+    throw new Error('REQUIRE_EMAIL_VERIFICATION needs MAIL_PROVIDER (brevo, resend or log).');
+  }
+
+  const google = { clientId: env.GOOGLE_CLIENT_ID || '', clientSecret: env.GOOGLE_CLIENT_SECRET || '' };
+  google.enabled = Boolean(google.clientId && google.clientSecret);
+
   return {
     isProd,
+    publicUrl,
+    mail,
+    requireEmailVerification,
+    google,
     port: int(env.PORT, 3001),
     // Turso (production): TURSO_DATABASE_URL=libsql://<db>.turso.io plus TURSO_AUTH_TOKEN.
     // Otherwise a local SQLite file (development): DATABASE_PATH, default server/data/backly.db.

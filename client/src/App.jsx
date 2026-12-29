@@ -9,11 +9,12 @@ import FocusPage from './pages/FocusPage';
 import Landing from './pages/Landing';
 import GoalsPage from './pages/GoalsPage';
 import Library from './pages/Library';
+import VerifyEmail, { VerifyGate } from './pages/VerifyEmail';
 import SubjectPage from './pages/SubjectPage';
 import WatchPage from './pages/WatchPage';
 
 function Gate({ children, need }) {
-  const { status, retry } = useAuth();
+  const { status, retry, user, authConfig } = useAuth();
   if (status === 'loading') return <PageLoader />;
   if (status === 'offline') {
     return (
@@ -26,6 +27,7 @@ function Gate({ children, need }) {
   const authed = status === 'authed';
   if (need === 'user' && !authed) return <Navigate to="/login" replace />;
   if (need === 'guest' && authed) return <Navigate to="/dashboard" replace />;
+  if (need === 'user' && authConfig.verificationRequired && user && !user.emailVerified) return <VerifyGate />;
   return children;
 }
 
@@ -42,6 +44,7 @@ export default function App() {
     <div className="bk-app">
       <Routes>
         <Route path="/" element={<Home />} />
+        <Route path="/verify-email" element={<VerifyEmail />} />
         <Route path="/login" element={<Gate need="guest"><AuthPage mode="login" /></Gate>} />
         <Route path="/signup" element={<Gate need="guest"><AuthPage mode="signup" /></Gate>} />
         <Route element={<Gate need="user"><AppShell /></Gate>}>

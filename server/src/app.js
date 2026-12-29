@@ -5,7 +5,7 @@ import cors from 'cors';
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import helmet from 'helmet';
-import { clockContext, errorHandler, notFoundHandler, originGuard, requireAuth } from './middleware/core.js';
+import { clockContext, errorHandler, notFoundHandler, originGuard, requireAuth, requireVerified } from './middleware/core.js';
 import { authRoutes } from './routes/auth.js';
 import { goalRoutes } from './routes/goals.js';
 import { pomodoroRoutes } from './routes/pomodoro.js';
@@ -17,7 +17,7 @@ import { videoRoutes } from './routes/videos.js';
  * Builds the Express app. Everything it depends on is passed in, so the tests can use an
  * in-memory database, a fake YouTube service and a fake clock.
  */
-export function createApp({ db, config, youtube, clock = () => new Date() }) {
+export function createApp({ db, config, youtube, mailer = null, google = null, clock = () => new Date() }) {
   const app = express();
   app.disable('x-powered-by');
   if (config.trustProxy) app.set('trust proxy', config.trustProxy);
@@ -57,9 +57,9 @@ export function createApp({ db, config, youtube, clock = () => new Date() }) {
 
   app.get('/api/health', (_req, res) => res.json({ ok: true }));
   app.use('/api', limiter(60 * 1000, 600));
-  app.use('/api/auth', authRoutes({ db, config, authLimiter }));
+  app.use('/api/auth', authRoutes({ db, config, authLimiter, mailer, google }));
 
-  const guard = requireAuth(config, db);
+  const guard = [requireAuth(config, db), requireVerified(config)];
   app.use('/api/subjects', guard, subjectRoutes({ db, youtube }));
   app.use('/api/videos', guard, videoRoutes({ db, config }));
   app.use('/api/goals', guard, goalRoutes({ db }));

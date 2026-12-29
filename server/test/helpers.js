@@ -20,11 +20,43 @@ export function fakeYoutube() {
   };
 }
 
+/** Stands in for the email provider: keeps every email so a test can read the link. */
+export function fakeMailer() {
+  const outbox = [];
+  return {
+    outbox,
+    failNext: false,
+    async send(mail) {
+      if (this.failNext) {
+        this.failNext = false;
+        throw new Error('mail down');
+      }
+      outbox.push(mail);
+    },
+  };
+}
+export const tokenFrom = (mail) => decodeURIComponent(/token=([^\s"&]+)/.exec(mail.text)[1]);
+
+/** Stands in for Google: `profiles[code]` is what Google would answer for that code. */
+export function fakeGoogle() {
+  const profiles = {};
+  return {
+    profiles,
+    authUrl: ({ state }) => `https://accounts.google.test/auth?state=${state}`,
+    async exchange({ code }) {
+      if (!profiles[code]) throw new Error('bad code');
+      return profiles[code];
+    },
+  };
+}
+
 export async function startApp(initial = '2026-12-21T10:00:00Z') {
   const state = { now: new Date(initial) };
+  const mailer = fakeMailer();
+  const google = fakeGoogle();
   const db = await openDb({ url: ':memory:' });
-  const config = loadConfig({ NODE_ENV: 'test', JWT_SECRET: 'j'.repeat(40), DISABLE_RATE_LIMIT: '1', CLIENT_DIST: '/nonexistent' });
-  const app = createApp({ db, config, youtube: fakeYoutube(), clock: () => state.now });
+  const config = loadConfig({ NODE_ENV: 'test', JWT_SECRET: 'j'.repeat(40), DISABLE_RATE_LIMIT: '1', CLIENT_DIST: '/nonexistent', MAIL_PROVIDER: 'log', REQUIRE_EMAIL_VERIFICATION: '1', PUBLIC_URL: 'http://app.test', GOOGLE_CLIENT_ID: 'id', GOOGLE_CLIENT_SECRET: 'secret' });
+  const app = createApp({ db, config, youtube: fakeYoutube(), mailer, google, clock: () => state.now });
   const server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
@@ -58,16 +90,23 @@ export async function startApp(initial = '2026-12-21T10:00:00Z') {
     db,
     state,
     base,
+    mailer,
+    google,
     Client,
     setNow: (iso) => {
       state.now = new Date(iso);
     },
-    async signup(name = 'Asha Singh', tz = 'UTC') {
+    async signup(name = 'Asha Singh', tz = 'UTC', { verify = true } = {}) {
       n += 1;
       const c = new Client();
       c.headers['X-Timezone'] = tz;
       const res = await c.post('/api/auth/signup', { name, email: `user${n}@example.com`, password: 'password123' });
       if (res.status !== 201) throw new Error(`signup failed: ${JSON.stringify(res.body)}`);
+      if (verify) {
+        const v = await c.post('/api/auth/verify-email', { token: tokenFrom(mailer.outbox.at(-1)) });
+        if (v.status !== 200) throw new Error(`verify failed: ${JSON.stringify(v.body)}`);
+      }
+      c.email = `user${n}@example.com`;
       return c;
     },
     close: () => new Promise((resolve) => server.close(() => { db.close(); resolve(); })),

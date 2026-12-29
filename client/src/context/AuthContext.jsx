@@ -7,16 +7,21 @@ export const useAuth = () => useContext(AuthContext);
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [status, setStatus] = useState('loading'); // loading | authed | anon | offline
+  const [authConfig, setAuthConfig] = useState({ googleEnabled: false, verificationRequired: false });
 
   const boot = useCallback(() => {
     setStatus('loading');
+    // Which sign-in options the server offers. If this fails, the plain email form still works.
+    const configLoaded = api.get('/auth/config').then(setAuthConfig, () => {});
     api.get('/auth/me').then(
-      ({ user: u }) => {
+      async ({ user: u }) => {
+        await configLoaded;
         setUser(u);
         setStatus('authed');
       },
       (err) => setStatus(err.status === 0 ? 'offline' : 'anon'),
     );
+
   }, []);
 
   useEffect(() => {
@@ -57,6 +62,6 @@ export function AuthProvider({ children }) {
     }
   }, []);
 
-  const value = useMemo(() => ({ user, status, login, signup, logout, refreshUser, setUser, retry: boot }), [user, status, login, signup, logout, refreshUser, boot]);
+  const value = useMemo(() => ({ user, status, authConfig, login, signup, logout, refreshUser, setUser, retry: boot }), [user, status, authConfig, login, signup, logout, refreshUser, boot]);
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
